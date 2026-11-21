@@ -61,7 +61,7 @@ spring:
         max.in.flight.requests.per.connection: 5   # máximo compatible con la idempotencia
         linger.ms: 5                               # agrupa envíos cercanos en un mismo lote
         spring.json.add.type.headers: false
-        max.block.ms: 5000
+        max.block.ms: 2000
         request.timeout.ms: 5000
         delivery.timeout.ms: 15000
 
