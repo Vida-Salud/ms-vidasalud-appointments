@@ -5,6 +5,8 @@ import cl.duoc.ms_vidasalud_appointments.messaging.event.AtencionEstadoCambiadoE
 import cl.duoc.ms_vidasalud_appointments.messaging.kafka.dto.ActorEvento;
 import cl.duoc.ms_vidasalud_appointments.messaging.kafka.dto.DatosEventoAtencion;
 import cl.duoc.ms_vidasalud_appointments.messaging.kafka.dto.EventoAtencion;
+import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.common.header.Headers;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
@@ -16,6 +18,7 @@ import org.springframework.kafka.support.SendResult;
 import org.springframework.stereotype.Component;
 
 import java.time.Clock;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.UUID;
 
@@ -29,6 +32,9 @@ import java.util.UUID;
  * cuando el cambio de estado ya está guardado, así que un error de Kafka se registra en el log y no
  * se relanza. El envío es asíncrono; su resultado se registra en el callback.
  * <p>
+ * Los metadatos del envelope también van como headers del record ({@code eventId}, {@code eventType}, ...),
+ * para que consumidores y herramientas filtren o rastreen sin deserializar el value.
+ * <p>
  * Con {@code vidasalud.kafka.habilitado=false} lo reemplaza {@link SinPublicacionEventos}.
  */
 @Component
@@ -36,6 +42,14 @@ import java.util.UUID;
 public class KafkaPublicadorEventos implements PublicadorEventos {
 
     private static final Logger log = LoggerFactory.getLogger(KafkaPublicadorEventos.class);
+
+    public static final String HEADER_EVENT_ID = "eventId";
+    public static final String HEADER_EVENT_TYPE = "eventType";
+    public static final String HEADER_EVENT_VERSION = "eventVersion";
+    public static final String HEADER_CORRELATION_ID = "correlationId";
+    public static final String HEADER_TRACE_ID = "traceId";
+    public static final String HEADER_SOURCE = "source";
+    public static final String HEADER_CONTENT_TYPE = "contentType";
 
     private final KafkaTemplate<String, EventoAtencion> kafkaTemplate;
     private final Clock clock;
@@ -76,13 +90,33 @@ public class KafkaPublicadorEventos implements PublicadorEventos {
         String key = String.valueOf(evento.atencionId());
 
         try {
-            kafkaTemplate.send(topico, key, mensaje)
+            kafkaTemplate.send(registro(key, mensaje))
                     .whenComplete((resultado, error) -> registrarResultado(resultado, error, mensaje));
         } catch (KafkaException | org.apache.kafka.common.KafkaException e) {
             // Spring envuelve en su KafkaException los envíos que fallan de inmediato (p. ej. sin
             // metadata tras max.block.ms); si no se puede crear el productor, llega la de Apache.
             log.error("No se pudo publicar el evento [topic={}, atencionId={}, eventId={}]",
                     topico, evento.atencionId(), mensaje.eventId(), e);
+        }
+    }
+
+    private ProducerRecord<String, EventoAtencion> registro(String key, EventoAtencion mensaje) {
+        ProducerRecord<String, EventoAtencion> registro = new ProducerRecord<>(topico, key, mensaje);
+        Headers headers = registro.headers();
+        agregar(headers, HEADER_EVENT_ID, mensaje.eventId());
+        agregar(headers, HEADER_EVENT_TYPE, mensaje.type());
+        agregar(headers, HEADER_EVENT_VERSION, String.valueOf(mensaje.version()));
+        agregar(headers, HEADER_CORRELATION_ID, mensaje.correlationId());
+        agregar(headers, HEADER_TRACE_ID, mensaje.traceId());
+        agregar(headers, HEADER_SOURCE, mensaje.payload().origen().servicio());
+        agregar(headers, HEADER_CONTENT_TYPE, "application/json");
+        return registro;
+    }
+
+    // Un header sin valor (p. ej. traceId fuera de una petición HTTP) se omite en vez de enviarlo vacío.
+    private static void agregar(Headers headers, String nombre, String valor) {
+        if (valor != null) {
+            headers.add(nombre, valor.getBytes(StandardCharsets.UTF_8));
         }
     }
 

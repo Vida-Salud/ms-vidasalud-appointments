@@ -6,6 +6,8 @@ import cl.duoc.ms_vidasalud_appointments.messaging.kafka.dto.ActorEvento;
 import cl.duoc.ms_vidasalud_appointments.messaging.kafka.dto.EventoAtencion;
 import cl.duoc.ms_vidasalud_appointments.messaging.kafka.dto.OrigenEvento;
 import cl.duoc.ms_vidasalud_appointments.model.EstadoAtencion;
+import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.common.header.Header;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.slf4j.MDC;
@@ -16,13 +18,12 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CompletableFuture;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -39,7 +40,7 @@ class KafkaPublicadorEventosTest {
 
     @Test
     void publicaEnElTopicoConElAtencionIdComoKeyYElEnvelopeCompleto() {
-        when(template.send(anyString(), anyString(), any())).thenReturn(new CompletableFuture<>());
+        when(template.send(any(ProducerRecord.class))).thenReturn(new CompletableFuture<>());
 
         MDC.put(TraceIdFilter.MDC_KEY, "abc-123");
         try {
@@ -65,7 +66,7 @@ class KafkaPublicadorEventosTest {
 
     @Test
     void sinEstadoAnteriorElTypeEsAppointmentCreated() {
-        when(template.send(anyString(), anyString(), any())).thenReturn(new CompletableFuture<>());
+        when(template.send(any(ProducerRecord.class))).thenReturn(new CompletableFuture<>());
 
         publicador.publicar(evento(EstadoAtencion.SOLICITADA, null));
 
@@ -78,7 +79,7 @@ class KafkaPublicadorEventosTest {
 
     @Test
     void unaKafkaExceptionDeSpringNoSePropaga() {
-        when(template.send(anyString(), anyString(), any())).thenThrow(new KafkaException("Send failed"));
+        when(template.send(any(ProducerRecord.class))).thenThrow(new KafkaException("Send failed"));
 
         assertThatCode(() -> publicador.publicar(evento(EstadoAtencion.CONFIRMADA, EstadoAtencion.SOLICITADA)))
                 .doesNotThrowAnyException();
@@ -86,7 +87,7 @@ class KafkaPublicadorEventosTest {
 
     @Test
     void unaKafkaExceptionDelClienteNoSePropaga() {
-        when(template.send(anyString(), anyString(), any()))
+        when(template.send(any(ProducerRecord.class)))
                 .thenThrow(new org.apache.kafka.common.KafkaException("Failed to construct kafka producer"));
 
         assertThatCode(() -> publicador.publicar(evento(EstadoAtencion.CONFIRMADA, EstadoAtencion.SOLICITADA)))
@@ -95,17 +96,62 @@ class KafkaPublicadorEventosTest {
 
     @Test
     void unEnvioQueFallaEnElCallbackNoSePropaga() {
-        when(template.send(anyString(), anyString(), any()))
+        when(template.send(any(ProducerRecord.class)))
                 .thenReturn(CompletableFuture.failedFuture(new KafkaException("broker caído")));
 
         assertThatCode(() -> publicador.publicar(evento(EstadoAtencion.CONFIRMADA, EstadoAtencion.SOLICITADA)))
                 .doesNotThrowAnyException();
     }
 
+    @Test
+    void elRecordLlevaLosMetadatosDelEventoComoHeaders() {
+        when(template.send(any(ProducerRecord.class))).thenReturn(new CompletableFuture<>());
+
+        MDC.put(TraceIdFilter.MDC_KEY, "abc-123");
+        try {
+            publicador.publicar(evento(EstadoAtencion.CONFIRMADA, EstadoAtencion.SOLICITADA));
+        } finally {
+            MDC.remove(TraceIdFilter.MDC_KEY);
+        }
+
+        ProducerRecord<String, EventoAtencion> registro = registroEnviado();
+        EventoAtencion mensaje = registro.value();
+        assertThat(header(registro, "eventId")).isEqualTo(mensaje.eventId());
+        assertThat(header(registro, "eventType")).isEqualTo("APPOINTMENT_STATUS_CHANGED");
+        assertThat(header(registro, "eventVersion")).isEqualTo("1");
+        assertThat(header(registro, "correlationId")).isEqualTo("atencion-42");
+        assertThat(header(registro, "traceId")).isEqualTo("abc-123");
+        assertThat(header(registro, "source")).isEqualTo("ms-vidasalud-appointments");
+        assertThat(header(registro, "contentType")).isEqualTo("application/json");
+    }
+
+    @Test
+    void sinTraceIdNoSeEnviaEseHeader() {
+        when(template.send(any(ProducerRecord.class))).thenReturn(new CompletableFuture<>());
+
+        publicador.publicar(evento(EstadoAtencion.SOLICITADA, null));
+
+        assertThat(registroEnviado().headers().lastHeader("traceId")).isNull();
+    }
+
     private EventoAtencion mensajeEnviado() {
-        ArgumentCaptor<EventoAtencion> captor = ArgumentCaptor.forClass(EventoAtencion.class);
-        verify(template).send(eq(TOPICO), eq("42"), captor.capture());
-        return captor.getValue();
+        return registroEnviado().value();
+    }
+
+    @SuppressWarnings("unchecked")
+    private ProducerRecord<String, EventoAtencion> registroEnviado() {
+        ArgumentCaptor<ProducerRecord<String, EventoAtencion>> captor = ArgumentCaptor.forClass(ProducerRecord.class);
+        verify(template).send(captor.capture());
+        ProducerRecord<String, EventoAtencion> registro = captor.getValue();
+        assertThat(registro.topic()).isEqualTo(TOPICO);
+        assertThat(registro.key()).isEqualTo("42");
+        return registro;
+    }
+
+    private static String header(ProducerRecord<?, ?> registro, String nombre) {
+        Header header = registro.headers().lastHeader(nombre);
+        assertThat(header).as("header " + nombre).isNotNull();
+        return new String(header.value(), StandardCharsets.UTF_8);
     }
 
     private static AtencionEstadoCambiadoEvent evento(EstadoAtencion estado, EstadoAtencion estadoAnterior) {
