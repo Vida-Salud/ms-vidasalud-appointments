@@ -359,3 +359,13 @@ del paciente. Contrato: `infra/docs/eventos-v1.md`.
 | `KAFKA_HABILITADO` | `true` | `false`: no publica en Kafka (despliegues sin clúster) |
 
 Si Kafka está caído, la petición responde igual (espera como máximo `max.block.ms` = 2 s) y el error queda en el log.
+
+El límite es menor que el read-timeout de 5 s del BFF: así el productor se rinde antes y el BFF no informa
+"servicio no disponible" por un cambio que sí quedó guardado.
+
+Configuración del productor: `acks=all` (el broker confirma cuando el evento está en al menos
+`min.insync.replicas=2` réplicas) y `enable.idempotence=true` (los reintentos no duplican ni desordenan).
+
+**Retención:** una vez publicado, el evento queda en `appointments.events` durante **7 días**
+(`retention.ms=604800000`), aunque report y audit ya lo hayan leído: leer un evento no lo borra. Pasados los 7 días
+Kafka lo elimina. Detalle en "Retención" de `infra/docs/kafka-diseno.md`.
